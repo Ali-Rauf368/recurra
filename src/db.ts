@@ -68,9 +68,27 @@ CREATE INDEX IF NOT EXISTS ix_inv_dunning ON invoices(status, next_attempt_on);
 CREATE INDEX IF NOT EXISTS ix_sched_open ON revenue_schedules(end_on);
 CREATE INDEX IF NOT EXISTS ix_jl_account ON journal_lines(account);
 CREATE INDEX IF NOT EXISTS ix_usage_sub ON usage_records(subscription_id, state);
+CREATE TABLE IF NOT EXISTS coupons(
+  id INTEGER PRIMARY KEY, code TEXT NOT NULL UNIQUE, kind TEXT NOT NULL CHECK(kind IN ('percent','amount')),
+  value INTEGER NOT NULL CHECK(value > 0), duration TEXT NOT NULL CHECK(duration IN ('once','repeating','forever')),
+  duration_months INTEGER, max_redemptions INTEGER, redeemed INTEGER NOT NULL DEFAULT 0, active INTEGER NOT NULL DEFAULT 1,
+  created_on TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS subscription_discounts(
+  id INTEGER PRIMARY KEY, subscription_id INTEGER NOT NULL REFERENCES subscriptions(id), coupon_id INTEGER NOT NULL REFERENCES coupons(id),
+  applied_on TEXT NOT NULL, months_remaining INTEGER, active INTEGER NOT NULL DEFAULT 1);
+CREATE INDEX IF NOT EXISTS ix_disc_sub ON subscription_discounts(subscription_id, active);
+CREATE TABLE IF NOT EXISTS periods(month TEXT PRIMARY KEY, closed_on TEXT NOT NULL, snapshot TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS webhook_endpoints(
+  id INTEGER PRIMARY KEY, url TEXT NOT NULL, secret TEXT NOT NULL, events TEXT NOT NULL DEFAULT '*',
+  active INTEGER NOT NULL DEFAULT 1, created_on TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS webhook_deliveries(
+  id INTEGER PRIMARY KEY, endpoint_id INTEGER NOT NULL REFERENCES webhook_endpoints(id), event_id INTEGER NOT NULL REFERENCES events(id),
+  status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending','delivered','failed')),
+  attempts INTEGER NOT NULL DEFAULT 0, next_attempt_at INTEGER NOT NULL, last_status INTEGER, last_error TEXT, delivered_at INTEGER);
+CREATE INDEX IF NOT EXISTS ix_wh_due ON webhook_deliveries(status, next_attempt_at);
 `;
 
-export const TABLES = ['idempotency', 'events', 'mrr_movements', 'journal_lines', 'journal_entries', 'revenue_schedules',
+export const TABLES = ['webhook_deliveries', 'webhook_endpoints', 'periods', 'subscription_discounts', 'coupons', 'idempotency', 'events', 'mrr_movements', 'journal_lines', 'journal_entries', 'revenue_schedules',
   'payments', 'invoice_lines', 'invoices', 'usage_records', 'subscriptions', 'plans', 'customers', 'settings'];
 
 export function openDb(file = ':memory:'): DB {
@@ -120,5 +138,9 @@ export function setClock(db: DB, day: string) {
 }
 
 export function event(db: DB, type: string, subject: string, data: unknown = {}) {
-  run(db, `INSERT INTO events(on_date,type,subject,data) VALUES(?,?,?,?)`, today(db), type, subject, JSON.stringify(data));
+  const id = run(db, `INSERT INTO events(on_date,type,subject,data) VALUES(?,?,?,?)`, today(db), type, subject, JSON.stringify(data));
+  // Transactional outbox: deliveries commit (or roll back) together with the change that caused them.
+  run(db, `INSERT INTO webhook_deliveries(endpoint_id,event_id,next_attempt_at)
+    SELECT id, ?, ? FROM webhook_endpoints WHERE active=1 AND (events='*' OR instr(','||events||',', ','||?||',')>0)`, id, Date.now(), type);
+  return id;
 }

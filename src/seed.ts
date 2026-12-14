@@ -1,7 +1,8 @@
 // Builds a realistic year of billing history by driving the real engine day by day.
 import { all, run, setClock, TABLES, today, tx, type DB } from './db.ts';
-import { advanceClock, cancelSubscription, changeSubscription, createCustomer, createPlan, createSubscription, recordUsage } from './billing.ts';
-import { mulberry32 } from './calc.ts';
+import { advanceClock, cancelSubscription, changeSubscription, createCoupon, createCustomer, createPlan, createSubscription, recordUsage } from './billing.ts';
+import { closePeriod } from './close.ts';
+import { addMonths, mulberry32 } from './calc.ts';
 
 const A = ['Bramble', 'Quayside', 'Halden', 'Copperleaf', 'Marlow', 'Tessellate', 'Orchard Row', 'Kestrel', 'Lumen', 'Saltmarsh',
   'Fernhill', 'Ironbark', 'Juniper', 'Larkspur', 'Mosaic', 'Northgate', 'Pebblebrook', 'Redwing', 'Silverline', 'Thistle', 'Umber', 'Wren'];
@@ -31,6 +32,12 @@ export function seed(db: DB, opts: { start?: string; until?: string; seed?: numb
     ] as any[];
   });
   const [starter, team, business, teamAnnual, enterprise, api] = plans;
+  tx(db, () => {
+    createCoupon(db, { code: 'LAUNCH20', kind: 'percent', value: 20, duration: 'repeating', duration_months: 3 });
+    createCoupon(db, { code: 'NONPROFIT', kind: 'percent', value: 15, duration: 'forever', max_redemptions: 40 });
+    createCoupon(db, { code: 'WELCOME50', kind: 'amount', value: 5000, duration: 'once' });
+  });
+  const coupons = ['LAUNCH20', 'NONPROFIT', 'WELCOME50'];
   const used = new Set<string>();
 
   const signUp = (card?: string, forced?: any) => tx(db, () => {
@@ -44,7 +51,8 @@ export function seed(db: DB, opts: { start?: string; until?: string; seed?: numb
     });
     const r = rnd();
     const p = forced ?? (r < 0.25 ? starter : r < 0.5 ? team : r < 0.68 ? business : r < 0.8 ? api : r < 0.94 ? teamAnnual : enterprise);
-    createSubscription(db, { customer_id: c.id, plan_id: p.id, quantity: 2 + Math.floor(rnd() * 20) });
+    const coupon = forced ? undefined : rnd() < 0.3 ? pick(coupons) : undefined;
+    createSubscription(db, { customer_id: c.id, plan_id: p.id, quantity: 2 + Math.floor(rnd() * 20), coupon });
   });
 
   for (let i = 0; i < 14; i++) signUp(i === 3 ? 'flaky' : i === 9 ? 'decline' : 'ok');
@@ -69,6 +77,8 @@ export function seed(db: DB, opts: { start?: string; until?: string; seed?: numb
     if (left === 9) signUp('insufficient', business);
     if (left === 5) signUp('decline', starter);
     advanceClock(db, 1);
+    // Month-end close a few days into the next month, as a finance team would.
+    if (today(db).slice(8) === '05') tx(db, () => closePeriod(db, addMonths(today(db), -1).slice(0, 7)));
   }
   return { today: today(db), plans: plans.length };
 }

@@ -1,4 +1,4 @@
-import { all, run, type DB } from './db.ts';
+import { all, get, HttpError, run, type DB } from './db.ts';
 
 export const ACC = {
   CASH: '1000 Cash',
@@ -22,6 +22,8 @@ export function post(db: DB, on: string, memo: string, ref: string, legs: Leg[])
   const sum = nonzero.reduce((s, [, v]) => s + v, 0);
   if (sum !== 0) throw new Error(`unbalanced journal entry "${memo}": off by ${sum}`);
   if (nonzero.length === 0) return;
+  if (get(db, `SELECT 1 FROM periods WHERE month=?`, on.slice(0, 7)))
+    throw new HttpError(409, `accounting period ${on.slice(0, 7)} is closed`);
   const id = run(db, `INSERT INTO journal_entries(posted_on,memo,ref) VALUES(?,?,?)`, on, memo, ref);
   for (const [account, v] of nonzero)
     run(db, `INSERT INTO journal_lines(entry_id,account,debit,credit) VALUES(?,?,?,?)`, id, account, Math.max(v, 0), Math.max(-v, 0));

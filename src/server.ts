@@ -8,11 +8,15 @@ import { trialBalance } from './ledger.ts';
 import { overview, reconcile } from './metrics.ts';
 import { seed } from './seed.ts';
 import { rateTiered } from './calc.ts';
+import { churnRisk, cohorts, forecast } from './analytics.ts';
+import * as wh from './webhooks.ts';
+import { closePeriod, listPeriods } from './close.ts';
 
 type Ctx = { db: DB; params: string[]; body: any; query: URLSearchParams };
 type Handler = (c: Ctx) => unknown;
 
-const SUBS_SQL = `SELECT s.*, c.name customer, p.name plan, p.code plan_code, p.pricing_model, p.interval_months
+const SUBS_SQL = `SELECT s.*, c.name customer, p.name plan, p.code plan_code, p.pricing_model, p.interval_months,
+    (SELECT cp.code FROM subscription_discounts d JOIN coupons cp ON cp.id=d.coupon_id WHERE d.subscription_id=s.id AND d.active=1) coupon
   FROM subscriptions s JOIN customers c ON c.id=s.customer_id JOIN plans p ON p.id=s.plan_id`;
 
 const routes: [string, RegExp, Handler][] = [
@@ -83,6 +87,24 @@ const routes: [string, RegExp, Handler][] = [
   }],
   ['GET', /^\/api\/ledger\/reconcile$/, ({ db }) => reconcile(db)],
   ['GET', /^\/api\/metrics\/overview$/, ({ db }) => overview(db)],
+  ['GET', /^\/api\/coupons$/, ({ db }) => all(db, `SELECT c.*, (SELECT COUNT(*) FROM subscription_discounts d WHERE d.coupon_id=c.id AND d.active=1) active_discounts FROM coupons c ORDER BY id DESC`)],
+  ['POST', /^\/api\/coupons$/, ({ db, body }) => billing.createCoupon(db, body)],
+  ['POST', /^\/api\/coupons\/(\d+)\/deactivate$/, ({ db, params }) => billing.deactivateCoupon(db, +params[0])],
+  ['POST', /^\/api\/subscriptions\/(\d+)\/discount$/, ({ db, params, body }) => billing.applyCoupon(db, +params[0], body)],
+
+  ['GET', /^\/api\/analytics\/cohorts$/, ({ db }) => cohorts(db)],
+  ['GET', /^\/api\/analytics\/churn-risk$/, ({ db }) => churnRisk(db)],
+  ['GET', /^\/api\/analytics\/forecast$/, ({ db }) => forecast(db)],
+
+  ['GET', /^\/api\/periods$/, ({ db }) => listPeriods(db)],
+  ['POST', /^\/api\/periods\/(\d{4}-\d{2})\/close$/, ({ db, params }) => closePeriod(db, params[0])],
+
+  ['GET', /^\/api\/webhooks$/, ({ db }) => ({ endpoints: wh.listEndpoints(db), deliveries: wh.listDeliveries(db) })],
+  ['POST', /^\/api\/webhooks$/, ({ db, body }) => wh.createEndpoint(db, body)],
+  ['POST', /^\/api\/webhooks\/(\d+)\/(enable|disable)$/, ({ db, params }) => wh.setEndpointActive(db, +params[0], params[1] === 'enable')],
+  ['POST', /^\/api\/webhooks\/(\d+)\/test$/, ({ db, params }) => wh.sendTest(db, +params[0])],
+  ['POST', /^\/api\/webhook-deliveries\/(\d+)\/retry$/, ({ db, params }) => wh.redeliver(db, +params[0])],
+
   ['GET', /^\/api\/events$/, ({ db }) => all(db, `SELECT * FROM events ORDER BY id DESC LIMIT 300`)],
 ];
 
@@ -155,5 +177,6 @@ if (import.meta.url === `file://${process.argv[1]}`) {
     console.log(`Seeded in ${Date.now() - t} ms`);
   }
   const port = Number(process.env.PORT ?? 4600);
+  setInterval(() => wh.dispatchDue(db).catch((e) => console.error('webhook dispatch', e)), 2000).unref();
   createApp(db).listen(port, () => console.log(`Recurra running on http://localhost:${port}`));
 }

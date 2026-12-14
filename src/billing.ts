@@ -1,7 +1,7 @@
 import { all, event, get, HttpError, run, setClock, today, tx, type DB } from './db.ts';
 import { ACC, post } from './ledger.ts';
 import { recognize } from './revrec.ts';
-import { addDays, addMonths, daysBetween, prorate, rateTiered, taxOf, validateTiers, type Tier } from './calc.ts';
+import { addDays, addMonths, daysBetween, prorate, rateTiered, roundHalfAway, taxOf, validateTiers, type Tier } from './calc.ts';
 
 export const RETRY_OFFSETS = [3, 7, 14]; // days after issue for dunning retries
 export const MAX_ATTEMPTS = RETRY_OFFSETS.length + 1;
@@ -52,6 +52,74 @@ export function createPlan(db: DB, b: any) {
 /** Amount billed in advance each period (base fee for usage plans). */
 export const recurringAmount = (p: Plan, qty: number) => (p.pricing_model === 'per_seat' ? p.unit_amount * qty : p.unit_amount);
 export const mrrOf = (p: Plan, qty: number) => Math.round(recurringAmount(p, qty) / p.interval_months);
+
+// ---------- coupons ----------
+
+export function createCoupon(db: DB, b: any) {
+  const code = String(b?.code ?? '').toUpperCase();
+  if (!/^[A-Z0-9_-]{3,32}$/.test(code)) throw new HttpError(400, 'code must be 3-32 letters, digits, - or _');
+  if (!['percent', 'amount'].includes(b.kind)) throw new HttpError(400, 'kind must be percent or amount');
+  const value = int(b.value, 'value', 1);
+  if (b.kind === 'percent' && value > 100) throw new HttpError(400, 'percent must be 1-100');
+  if (!['once', 'repeating', 'forever'].includes(b.duration)) throw new HttpError(400, 'duration must be once, repeating or forever');
+  const months = b.duration === 'repeating' ? int(b.duration_months, 'duration_months', 1) : null;
+  const max = b.max_redemptions == null ? null : int(b.max_redemptions, 'max_redemptions', 1);
+  if (get(db, `SELECT 1 FROM coupons WHERE code=?`, code)) throw new HttpError(409, 'coupon code already exists');
+  const id = run(db, `INSERT INTO coupons(code,kind,value,duration,duration_months,max_redemptions,created_on) VALUES(?,?,?,?,?,?,?)`,
+    code, b.kind, value, b.duration, months, max, today(db));
+  event(db, 'coupon.created', `coupon:${id}`, { code });
+  return get(db, `SELECT * FROM coupons WHERE id=?`, id);
+}
+
+const activeDiscount = (db: DB, subId: number) => get(db, `SELECT sd.*, c.code, c.kind, c.value, c.duration FROM subscription_discounts sd
+  JOIN coupons c ON c.id=sd.coupon_id WHERE sd.subscription_id=? AND sd.active=1`, subId);
+
+export const discountOn = (d: any, base: number) =>
+  !d || base <= 0 ? 0 : Math.min(base, d.kind === 'percent' ? roundHalfAway((base * d.value) / 100) : d.value);
+
+/** MRR net of any active discount: what the customer is actually committed to pay per month. */
+function targetMrr(db: DB, p: Plan, qty: number, subId: number) {
+  const base = recurringAmount(p, qty);
+  return Math.round((base - discountOn(activeDiscount(db, subId), base)) / p.interval_months);
+}
+
+/** Recurring line plus its discount line (same service period, so revenue is recognized net). Consumes the coupon. */
+function billRecurring(db: DB, p: Plan, s: Sub, start: string, end: string): Line[] {
+  const line = recurringLine(p, s.quantity, start, end);
+  let d = activeDiscount(db, s.id);
+  if (d && d.months_remaining !== null && d.months_remaining <= 0) {
+    run(db, `UPDATE subscription_discounts SET active=0 WHERE id=?`, d.id);
+    event(db, 'discount.ended', `subscription:${s.id}`, { code: d.code });
+    moveMrr(db, sub(db, s.id), targetMrr(db, p, s.quantity, s.id));
+    d = undefined;
+  }
+  const off = discountOn(d, line.amount);
+  if (!d || !off) return [line];
+  if (d.months_remaining !== null) run(db, `UPDATE subscription_discounts SET months_remaining=months_remaining-? WHERE id=?`, p.interval_months, d.id);
+  const label = d.kind === 'percent' ? `${d.value}% off` : `$${(d.value / 100).toFixed(2)} off`;
+  return [line, { kind: 'discount', description: `Coupon ${d.code} (${label})`, amount: -off, period_start: start, period_end: end }];
+}
+
+export function applyCoupon(db: DB, subId: number, b: any, atCreate = false) {
+  const s = sub(db, subId);
+  if (s.status === 'canceled') throw new HttpError(409, 'subscription is canceled');
+  const c = get(db, `SELECT * FROM coupons WHERE code=?`, String(b?.code ?? '').toUpperCase());
+  if (!c || !c.active) throw new HttpError(404, 'coupon not found or inactive');
+  if (c.max_redemptions !== null && c.redeemed >= c.max_redemptions) throw new HttpError(409, 'coupon fully redeemed');
+  if (activeDiscount(db, subId)) throw new HttpError(409, 'subscription already has a discount');
+  const months = c.duration === 'forever' ? null : c.duration === 'once' ? 1 : c.duration_months;
+  run(db, `INSERT INTO subscription_discounts(subscription_id,coupon_id,applied_on,months_remaining) VALUES(?,?,?,?)`, subId, c.id, today(db), months);
+  run(db, `UPDATE coupons SET redeemed=redeemed+1 WHERE id=?`, c.id);
+  event(db, 'discount.applied', `subscription:${subId}`, { code: c.code });
+  // At signup the 'new' movement already reflects the discount.
+  if (!atCreate && s.status !== 'trialing') moveMrr(db, s, targetMrr(db, plan(db, s.plan_id), s.quantity, subId));
+  return { ...sub(db, subId), discount: activeDiscount(db, subId) };
+}
+
+export function deactivateCoupon(db: DB, id: number) {
+  run(db, `UPDATE coupons SET active=0 WHERE id=?`, id);
+  return get(db, `SELECT * FROM coupons WHERE id=?`, id);
+}
 
 function moveMrr(db: DB, s: Sub, newMrr: number, kind?: 'new' | 'churn') {
   const delta = newMrr - s.mrr;
@@ -211,9 +279,10 @@ export function createSubscription(db: DB, b: any) {
     VALUES(?,?,?,?,?,?,?,?)`, b.customer_id, p.id, qty, trial ? 'trialing' : 'active', anchor, day, end, day);
   const s = sub(db, id);
   event(db, 'subscription.created', `subscription:${id}`, { plan: p.code, qty, trial });
+  if (b.coupon) applyCoupon(db, id, { code: b.coupon }, true);
   if (!trial) {
-    moveMrr(db, s, mrrOf(p, qty), 'new');
-    issueInvoice(db, s.customer_id, id, 'subscription_create', [recurringLine(p, qty, day, end)]);
+    moveMrr(db, sub(db, id), targetMrr(db, p, qty, id), 'new');
+    issueInvoice(db, s.customer_id, id, 'subscription_create', billRecurring(db, p, s, day, end));
   }
   return sub(db, id);
 }
@@ -235,15 +304,17 @@ export function changeSubscription(db: DB, id: number, b: any) {
   event(db, 'subscription.updated', `subscription:${id}`, { from: { plan: oldP.code, qty: s.quantity }, to: { plan: newP.code, qty } });
   if (s.status === 'trialing') return sub(db, id); // no billing yet
 
-  moveMrr(db, s, mrrOf(newP, qty));
+  moveMrr(db, s, targetMrr(db, newP, qty, id));
   const remaining = daysBetween(day, s.current_period_end);
   const total = daysBetween(s.current_period_start, s.current_period_end);
   const end = s.current_period_end;
+  const d = activeDiscount(db, id);
+  const net = (p: Plan, q: number) => recurringAmount(p, q) - discountOn(d, recurringAmount(p, q));
   issueInvoice(db, s.customer_id, id, 'subscription_update', [
     { kind: 'proration', description: `Unused time on ${recurringLine(oldP, s.quantity, day, end).description}`, quantity: s.quantity,
-      amount: -prorate(recurringAmount(oldP, s.quantity), remaining, total), period_start: day, period_end: end },
+      amount: -prorate(net(oldP, s.quantity), remaining, total), period_start: day, period_end: end },
     { kind: 'proration', description: `Remaining time on ${recurringLine(newP, qty, day, end).description}`, quantity: qty,
-      amount: prorate(recurringAmount(newP, qty), remaining, total), period_start: day, period_end: end },
+      amount: prorate(net(newP, qty), remaining, total), period_start: day, period_end: end },
   ]);
   return sub(db, id);
 }
@@ -290,9 +361,9 @@ function renew(db: DB, s: Sub) {
     if (s.cancel_at_period_end) return endSubscription(db, s, 'trial_canceled');
     const end = addMonths(day, p.interval_months, s.anchor_day);
     run(db, `UPDATE subscriptions SET status='active', current_period_start=?, current_period_end=? WHERE id=?`, day, end, s.id);
-    moveMrr(db, s, mrrOf(p, s.quantity), 'new');
+    moveMrr(db, s, targetMrr(db, p, s.quantity, s.id), 'new');
     event(db, 'subscription.trial_converted', `subscription:${s.id}`);
-    issueInvoice(db, s.customer_id, s.id, 'subscription_create', [recurringLine(p, s.quantity, day, end)]);
+    issueInvoice(db, s.customer_id, s.id, 'subscription_create', billRecurring(db, p, sub(db, s.id), day, end));
     return;
   }
   const usage = usageLine(db, p, s);
@@ -302,7 +373,7 @@ function renew(db: DB, s: Sub) {
   }
   const end = addMonths(day, p.interval_months, s.anchor_day);
   run(db, `UPDATE subscriptions SET current_period_start=?, current_period_end=? WHERE id=?`, day, end, s.id);
-  const lines = [recurringLine(p, s.quantity, day, end)];
+  const lines = billRecurring(db, p, s, day, end);
   if (usage) lines.push(usage);
   const invId = issueInvoice(db, s.customer_id, s.id, 'subscription_cycle', lines);
   if (usage) markUsageBilled(db, s.id, invId);
