@@ -11,6 +11,7 @@ import { rateTiered } from './calc.ts';
 import { churnRisk, cohorts, forecast } from './analytics.ts';
 import * as wh from './webhooks.ts';
 import { closePeriod, listPeriods } from './close.ts';
+import { createCopilot, MODEL } from './copilot.ts';
 
 type Ctx = { db: DB; params: string[]; body: any; query: URLSearchParams };
 type Handler = (c: Ctx) => unknown;
@@ -128,10 +129,22 @@ const send = (res: ServerResponse, status: number, body: string, type = 'applica
 const PUBLIC = join(dirname(fileURLToPath(import.meta.url)), '..', 'public');
 const TYPES: Record<string, string> = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript', '.css': 'text/css', '.svg': 'image/svg+xml' };
 
-export function createApp(db: DB) {
+export function createApp(db: DB, copilot = createCopilot(db)) {
+  // Long-running AI calls: no DB transaction around them (approved actions open their own).
+  const asyncRoutes: [string, RegExp, (body: any, params: string[]) => Promise<unknown>][] = [
+    ['POST', /^\/api\/copilot$/, (body) => copilot.ask(body)],
+    ['POST', /^\/api\/copilot\/([\w-]+)\/decide$/, (body, p) => copilot.decide(p[0], body)],
+    ['GET', /^\/api\/copilot\/([\w-]+)$/, async (_, p) => copilot.get(p[0])],
+    ['GET', /^\/api\/copilot-info$/, async () => ({ model: MODEL })],
+  ];
   return createServer(async (req, res) => {
     const url = new URL(req.url ?? '/', 'http://x');
     try {
+      const ar = asyncRoutes.find(([m, re]) => m === req.method && re.test(url.pathname));
+      if (ar) {
+        const body = req.method === 'POST' ? await readBody(req) : undefined;
+        return send(res, 200, JSON.stringify(await ar[2](body, url.pathname.match(ar[1])!.slice(1))));
+      }
       if (url.pathname.startsWith('/api/')) {
         const match = routes.find(([m, re]) => m === req.method && re.test(url.pathname));
         if (!match) throw new HttpError(404, 'route not found');

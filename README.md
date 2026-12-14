@@ -2,9 +2,11 @@
 
 Recurra is a subscription billing and revenue recognition engine. It covers the path from a plan in the catalog to a reconciled general ledger: invoicing, proration, card retries, deferred revenue and SaaS metrics.
 
-It needs no dependencies, only Node 24 (native TypeScript and the built-in `node:sqlite`).
+It runs on Node 24 (native TypeScript, built-in `node:sqlite`). The only dependency is `@anthropic-ai/sdk`, which the AI Copilot uses.
 
 ```bash
+npm install
+ant auth login   # or set ANTHROPIC_API_KEY; needed only for the Copilot
 npm start        # http://localhost:4600 — the first start seeds a year of history (~3 s)
 npm test         # engine, accounting and HTTP tests
 npm run reseed   # delete the database and seed again
@@ -30,6 +32,16 @@ npm run reseed   # delete the database and seed again
 | **Webhooks** | Outbox pattern: deliveries are queued in the same transaction as the change that caused them. Payloads are signed with `Recurra-Signature: t=…,v1=HMAC-SHA256(secret, "t.body")`, retried with exponential backoff up to 8 attempts, and recorded in a delivery log with manual redelivery. `webhooks.verify()` is the receiver-side check, with a timestamp tolerance against replays. |
 | **API safety** | Every mutation runs in a single transaction. `Idempotency-Key` replays the stored response instead of applying the change twice. |
 
+## 🤖 Recurra Copilot (AI assistant)
+
+Open the robot button in the bottom-right corner of any page, or use the **AI briefing**, **Ask Copilot** (customer page) or **Explain** (invoice page) shortcuts. The Copilot runs on Claude (`claude-opus-5-5`; override with `COPILOT_MODEL`). It works in a tool-use loop over the live data:
+
+- **Read tools (run automatically):** overview metrics, customer search and detail, invoices with payment attempts, churn risk, cohorts, forecast, ledger and close status, catalog, and the activity log.
+- **Action tools (need approval):** apply a coupon, change seats or plan, cancel or resume a subscription, retry a payment, create a coupon. The model can only *propose* these. The UI shows an Approve or Decline card, and the card's summary is built from the database, not from the model's text. An approved action runs in its own transaction and is logged as `copilot.action_approved`. When you decline, the model is told and does not retry.
+- **Typical uses:** a daily business briefing, explaining an MRR change or an invoice's proration, prioritizing at-risk accounts, drafting dunning or win-back emails (shown as drafts, never sent), and checking that the books are ready to close.
+- **Safeguards:** requests use server-side refusal fallbacks (`fallbacks: "default"`). Tool output is treated as data, not instructions. A turn is capped at 12 steps. If the API fails, approved actions stay recorded and the conversation can continue.
+- **Storage:** conversations live in server memory for 6 hours.
+
 ## Simulated clock
 
 Billing runs on a simulated clock. Advancing it (**+1 day / +1 week / +30 days** in the header, or `POST /api/clock/advance {"days": n}`) runs everything due on each day, in this order: renewals and trial conversions, dunning retries, then revenue recognition. The seed data is produced by the same engine running day by day from 2026-01-01, so the history obeys the same rules as live changes.
@@ -46,6 +58,7 @@ POST /api/subscriptions/:id/cancel    {at_period_end: true|false}
 POST /api/subscriptions/:id/resume    POST /api/subscriptions/:id/usage {quantity}
 GET  /api/invoices[?status=][/:id]    POST /api/invoices/:id/pay     (manual retry)
 POST /api/clock/advance {days}        POST /api/reset                (reseed)
+POST /api/copilot {message, conversation_id?}     POST /api/copilot/:id/decide {decisions:{tool_use_id:true|false}}
 GET  /api/coupons                     POST /api/coupons              {code,kind,value,duration,duration_months?,max_redemptions?}
 POST /api/subscriptions/:id/discount  {code}
 GET  /api/analytics/cohorts | churn-risk | forecast
@@ -67,6 +80,7 @@ src/metrics.ts   SaaS metrics and ledger/subledger reconciliation
 src/analytics.ts cohorts, churn-risk scoring, MRR forecast
 src/close.ts     month-end close and period locking
 src/webhooks.ts  signed outbox delivery, backoff, verification
+src/copilot.ts   AI Copilot: Claude tool loop, read/action tools, approval flow
 src/seed.ts      deterministic one-year simulation (with coupons and monthly closes)
 src/server.ts    HTTP API, idempotency, static UI
 public/          web console (vanilla JS, SVG charts)

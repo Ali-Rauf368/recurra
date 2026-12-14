@@ -81,7 +81,8 @@ const views = {
     const k = (l, v, sub = '') => `<div class="card kpi"><div class="l">${l}</div><div class="v">${v}</div><div class="l">${sub}</div></div>`;
     const agingTotal = Object.values(o.aging).reduce((a, b) => a + b, 0) || 1;
     view.innerHTML = `
-      <h1>Overview <span class="muted" style="font-weight:400;font-size:13px">as of ${esc(o.today)}</span></h1>
+      <h1>Overview <span class="muted" style="font-weight:400;font-size:13px">as of ${esc(o.today)}</span><span class="spacer"></span>
+        <button data-ask="Give me today's business briefing: key metrics, what changed recently, risks, and the 3 most important things to do this week.">🤖 AI briefing</button></h1>
       <div class="grid kpis">
         ${k('MRR', money(o.mrr, false), `ARR ${kmoney(o.arr)}`)}
         ${k('Paying customers', o.payingCustomers, `ARPA ${money(o.arpa, false)}`)}
@@ -129,6 +130,7 @@ const views = {
   async '/customers/:id'(id) {
     const [c, plans] = await Promise.all([api('/customers/' + id), api('/plans')]);
     view.innerHTML = `<h1>${esc(c.name)} ${tag(c.card)}<span class="spacer"></span>
+        <button data-ask="Brief me on customer #${c.id} (${esc(c.name)}): account health, billing and payment history, churn risk, and the best next step. If something should be done, propose it.">🤖 Ask Copilot</button>
         <button id="card">Change card</button><button class="primary" id="sub">Add subscription</button></h1>
       <div class="grid kpis">
         <div class="card kpi"><div class="l">MRR</div><div class="v">${money(c.subscriptions.filter((s) => s.status !== 'canceled').reduce((a, s) => a + s.mrr, 0), false)}</div></div>
@@ -171,6 +173,7 @@ const views = {
   async '/invoices/:id'(id) {
     const inv = await api('/invoices/' + id);
     view.innerHTML = `<h1>${esc(inv.number)} ${tag(inv.status)}<span class="spacer"></span>
+      <button data-ask="Explain invoice #${inv.id} (${esc(inv.number)}) in plain language: what each line is for, how proration, discounts, tax and credits were computed, and the payment status. If the customer should be contacted, draft a short, friendly email.">🤖 Explain</button>
       ${inv.status === 'open' ? '<button class="primary" id="pay">Retry payment now</button>' : ''}</h1>
       <div class="card" style="margin-bottom:14px"><div class="row"><div><strong>${esc(inv.customer)}</strong><div class="muted">${esc(inv.email)}</div></div>
         <span class="spacer"></span><div class="muted">Issued ${inv.issued_on} · ${esc(inv.reason.replace(/_/g, ' '))}${inv.next_attempt_on ? ` · next retry ${inv.next_attempt_on}` : ''}</div></div></div>
@@ -378,3 +381,89 @@ document.querySelectorAll('[data-adv]').forEach((b) => (b.onclick = () => act(as
 }, `Advanced ${b.dataset.adv} day(s): renewals, retries and revenue recognition ran`)));
 addEventListener('hashchange', refresh);
 refresh();
+
+// ---------- Copilot ----------
+const bot = { id: null, busy: false };
+const SUGGESTIONS = [
+  "Give me today's business briefing",
+  'Which customers are most at risk of churning, and what should we do?',
+  'Why did MRR change last month? Break it down.',
+  'Which invoices are past due? Draft a reminder email for each.',
+  'Are the books reconciled and ready for month-end close?',
+];
+function md(t) {
+  const inline = (x) => esc(x).replace(/\*\*(.+?)\*\*/g, '<strong>$1</strong>').replace(/`([^`]+)`/g, '<code>$1</code>');
+  const out = [];
+  let list = null, table = null;
+  const flush = () => {
+    if (list) { out.push(`<ul>${list.map((li) => `<li>${inline(li)}</li>`).join('')}</ul>`); list = null; }
+    if (table) { out.push(`<table>${table.map((r, i) => `<tr>${r.map((c) => i === 0 ? `<th>${inline(c)}</th>` : `<td>${inline(c)}</td>`).join('')}</tr>`).join('')}</table>`); table = null; }
+  };
+  for (const line of t.split('\n')) {
+    const l = line.trim();
+    if (/^\|.*\|$/.test(l)) { if (/^\|[\s:|-]+\|$/.test(l)) continue; (table ??= []).push(l.slice(1, -1).split('|').map((c) => c.trim())); continue; }
+    if (/^[-*•] /.test(l)) { if (table) flush(); (list ??= []).push(l.slice(2)); continue; }
+    flush();
+    if (/^#{1,4} /.test(l)) out.push(`<p><strong>${inline(l.replace(/^#+ /, ''))}</strong></p>`);
+    else if (l) out.push(`<p>${inline(l)}</p>`);
+  }
+  flush();
+  return out.join('');
+}
+function renderBot(state, thinking) {
+  const log = $('#bot-log');
+  const entries = state?.transcript ?? [];
+  const pending = state?.pending ?? [];
+  let html = entries.length ? '' : `<div class="msg assistant"><p>Hi! I'm your billing copilot. I can analyze revenue, customers, invoices and risk, draft emails, and propose actions. I'll always ask before changing anything.</p></div>
+    <div class="chips">${SUGGESTIONS.map((q) => `<button data-q="${esc(q)}">${esc(q)}</button>`).join('')}</div>`;
+  for (const e of entries) {
+    if (e.role === 'user') html += `<div class="msg user">${esc(e.text)}</div>`;
+    else if (e.role === 'assistant') html += `<div class="msg assistant">${md(e.text)}</div>`;
+    else if (e.role === 'notice') html += `<div class="msg notice">${esc(e.text)}</div>`;
+    else if (e.role === 'action') {
+      const p = e.status === 'pending' ? pending.find((x) => x.summary === e.text) : null;
+      html += `<div class="msg action">⚡ <strong>Proposed action</strong><div>${esc(e.text)}</div>${p
+        ? `<div class="row"><button class="primary" data-approve="${esc(p.tool_use_id)}">Approve</button><button data-decline="${esc(p.tool_use_id)}">Decline</button></div>`
+        : `<div class="muted">${esc(e.status)}</div>`}</div>`;
+    }
+  }
+  if (thinking) html += `<div class="msg thinking">Copilot is ${esc(thinking)}…</div>`;
+  log.innerHTML = html;
+  log.scrollTop = log.scrollHeight;
+}
+let botState = null;
+async function botCall(path, body, thinking) {
+  if (bot.busy) return;
+  bot.busy = true;
+  renderBot(botState, thinking);
+  try {
+    botState = await api(path, body);
+    bot.id = botState.conversation_id;
+    if (botState.transcript.some((e) => e.role === 'action' && e.status === 'approved')) refresh();
+  } catch (e) {
+    botState = { ...(botState ?? { transcript: [] }), transcript: [...(botState?.transcript ?? []), { role: 'notice', text: e.message }] };
+  } finally {
+    bot.busy = false;
+    renderBot(botState);
+  }
+}
+function botAsk(q) {
+  $('#bot').hidden = false;
+  $('#bot-fab').hidden = true;
+  if (bot.id && botState?.pending) return toast('Approve or decline the proposed action first', true);
+  if (botState) botState.transcript = [...botState.transcript, { role: 'user', text: q }];
+  else botState = { transcript: [{ role: 'user', text: q }] };
+  botCall('/copilot', { message: q, conversation_id: bot.id ?? undefined }, 'thinking');
+}
+$('#bot-fab').onclick = () => { $('#bot').hidden = false; $('#bot-fab').hidden = true; renderBot(botState); $('#bot-input').focus(); };
+$('#bot-close').onclick = () => { $('#bot').hidden = true; $('#bot-fab').hidden = false; };
+$('#bot-new').onclick = () => { bot.id = null; botState = null; renderBot(null); };
+$('#bot-form').onsubmit = (e) => { e.preventDefault(); const q = $('#bot-input').value.trim(); if (!q) return; $('#bot-input').value = ''; botAsk(q); };
+$('#bot-input').onkeydown = (e) => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); $('#bot-form').requestSubmit(); } };
+$('#bot-log').onclick = (e) => {
+  const q = e.target.closest('[data-q]'); if (q) return botAsk(q.dataset.q);
+  const a = e.target.closest('[data-approve],[data-decline]');
+  if (a) botCall(`/copilot/${bot.id}/decide`, { decisions: { [a.dataset.approve ?? a.dataset.decline]: !!a.dataset.approve } }, a.dataset.approve ? 'running the approved action' : 'continuing');
+};
+view.addEventListener('click', (e) => { const b = e.target.closest('[data-ask]'); if (b) botAsk(b.dataset.ask); });
+api('/copilot-info').then((i) => ($('#bot-model').textContent = i.model)).catch(() => {});

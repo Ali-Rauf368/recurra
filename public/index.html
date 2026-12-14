@@ -34,6 +34,13 @@
     </header>
     <main id="view"></main>
   </div>
+  <button id="bot-fab" title="Ask Recurra Copilot" aria-label="Open Copilot">🤖</button>
+  <aside id="bot" hidden>
+    <div class="bot-head"><span>🤖 <strong>Recurra Copilot</strong> <span class="muted" id="bot-model"></span></span>
+      <span><button id="bot-new" title="New conversation">New</button> <button id="bot-close" aria-label="Close">✕</button></span></div>
+    <div id="bot-log"></div>
+    <form id="bot-form"><textarea id="bot-input" rows="2" placeholder="Ask about revenue, customers, invoices… (Enter to send)"></textarea><button class="primary">Send</button></form>
+  </aside>
   <dialog id="modal"><form method="dialog" id="modal-body"></form></dialog>
   <div id="toast"></div>
   <script type="module" src="/app.js"></script>
