@@ -1,0 +1,37 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Recurra – Billing & Revenue</title>
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <aside class="nav">
+    <div class="brand"><span class="logo">◔</span> Recurra</div>
+    <a href="#/">Overview</a>
+    <a href="#/customers">Customers</a>
+    <a href="#/subscriptions">Subscriptions</a>
+    <a href="#/invoices">Invoices</a>
+    <a href="#/plans">Plans</a>
+    <a href="#/ledger">Ledger</a>
+    <a href="#/events">Activity</a>
+  </aside>
+  <div class="main">
+    <header class="top">
+      <div class="clock">
+        <span class="muted">Billing clock</span>
+        <strong id="today">…</strong>
+        <button data-adv="1">+1 day</button>
+        <button data-adv="7">+1 week</button>
+        <button data-adv="30">+30 days</button>
+      </div>
+      <div id="recon" class="recon"></div>
+    </header>
+    <main id="view"></main>
+  </div>
+  <dialog id="modal"><form method="dialog" id="modal-body"></form></dialog>
+  <div id="toast"></div>
+  <script type="module" src="/app.js"></script>
+</body>
+</html>

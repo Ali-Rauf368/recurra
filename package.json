@@ -1,0 +1,12 @@
+{
+  "name": "recurra",
+  "private": true,
+  "description": "Recurra – subscription billing, dunning and ASC 606 revenue recognition engine",
+  "type": "module",
+  "engines": { "node": ">=22.18" },
+  "scripts": {
+    "start": "node src/server.ts",
+    "reseed": "rm -f data/recurra.db* && node src/server.ts",
+    "test": "node --test \"test/**/*.test.ts\""
+  }
+}
